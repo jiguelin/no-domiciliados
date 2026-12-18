@@ -525,6 +525,43 @@ IMPORTANTE:
     except (TypeError, ValueError) as e:
         raise ValueError(f"Datos incompletos en la factura: {e}")
 
+FORMULARIOS_PAGO_VALIDOS = {"1662", "1663"}
+
+def texto_pdf(pdf_bytes: bytes) -> str:
+    """Texto del PDF (vacío si es escaneado o no se puede leer)."""
+    try:
+        from pypdf import PdfReader
+        return "\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(pdf_bytes)).pages)
+    except Exception:
+        return ""
+
+def es_reporte_declaraciones(pdf_bytes: bytes) -> bool:
+    t = texto_pdf(pdf_bytes).upper()
+    return "DECLARACIONES Y PAGOS" in t
+
+def leer_reporte_pagos_texto(pdf_bytes: bytes) -> list:
+    """
+    Lee el PDF 'Reporte de Declaraciones y Pagos' de SUNAT sin IA. Cada fila es como:
+      202611 1662 1221352433 18/12/2026 VISA RECAUDACION - - 14,00
+    Devuelve solo pagos reales (formularios 1662/1663 con monto > 0).
+    """
+    patron = re.compile(r"^\s*(\d{6})\s+(\d{4})\s+(\d{6,})\s+\d{2}/\d{2}/\d{4}\b.*?([\d.,]+)\s*$")
+    pagos = []
+    for linea in texto_pdf(pdf_bytes).splitlines():
+        m = patron.match(linea)
+        if not m:
+            continue
+        periodo, formulario, n_orden, monto = m.groups()
+        if formulario not in FORMULARIOS_PAGO_VALIDOS:
+            continue
+        try:
+            importe = redondear(parse_monto(monto))
+        except ValueError:
+            continue
+        if importe > 0:
+            pagos.append({"periodo": periodo, "formulario": formulario, "n_orden": n_orden, "importe": importe})
+    return pagos
+
 def extraer_detalle_declaraciones(file_bytes: bytes, filename: str) -> list:
     """
     Extrae las filas de pago del reporte SUNAT 'Detalle de Declaraciones y Pagos'.
@@ -581,8 +618,6 @@ def extraer_detalle_declaraciones(file_bytes: bytes, filename: str) -> list:
             # (Boleta de pago NPS / Boleta de pago Virtual). Se usan como respaldo cuando el
             # reporte no trae texto descriptivo en la columna DESCRIPCION (formato nuevo de
             # SUNAT "REPORTE de Declaraciones y Pagos", donde esa columna viene vacía "-").
-            FORMULARIOS_PAGO_VALIDOS = {"1662", "1663"}
-
             for i in range(header_row_idx + 1, len(df)):
                 row = df.iloc[i]
                 desc_val = str(row[col_desc]) if col_desc is not None and pd.notna(row[col_desc]) else ""
@@ -605,7 +640,7 @@ def extraer_detalle_declaraciones(file_bytes: bytes, filename: str) -> list:
                 n_orden = re.sub(r"\.0$", "", n_orden)
                 periodo = str(row[col_periodo]).strip() if col_periodo is not None else ""
                 periodo = re.sub(r"\.0$", "", periodo)
-                pagos.append({"periodo": periodo, "n_orden": n_orden, "importe": importe})
+                pagos.append({"periodo": periodo, "formulario": formulario_val, "n_orden": n_orden, "importe": importe})
 
         if pagos:
             return pagos
@@ -613,6 +648,9 @@ def extraer_detalle_declaraciones(file_bytes: bytes, filename: str) -> list:
         tabla_texto = df.to_csv(index=False)
         content_block = {"type": "text", "text": f"Contenido del reporte SUNAT (filas crudas):\n{tabla_texto}"}
     else:
+        pagos_texto = leer_reporte_pagos_texto(file_bytes)
+        if pagos_texto:
+            return pagos_texto
         b64 = pdf_to_base64(file_bytes)
         content_block = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": b64}}
 
@@ -631,12 +669,12 @@ que no registran importe a pagar o registran cero" (Monto = 0), como 0601 o 0617
 En cualquier formato, extrae SOLO las filas de pagos reales de IGV/renta no domiciliado (nunca
 las de Monto/Importe = 0). Para cada fila relevante extrae: PERIODO (o el período del reporte si
 no aparece por fila), N° DE ORDEN, e IMPORTE/MONTO PAGADO (siempre un número entero en soles, sin
-decimales — redondea si viene con decimales).
+decimales — redondea si viene con decimales) y el N° de FORMULARIO si aparece.
 
 Responde SOLO con JSON válido sin markdown, en este formato exacto:
 [
-  {"periodo": "202605", "n_orden": "228769105", "importe": 276},
-  {"periodo": "202605", "n_orden": "228768591", "importe": 2}
+  {"periodo": "202605", "formulario": "1662", "n_orden": "228769105", "importe": 276},
+  {"periodo": "202605", "formulario": "1662", "n_orden": "228768591", "importe": 2}
 ]"""
 
     resp = client.messages.create(
@@ -686,10 +724,14 @@ El importe siempre es numero entero en soles."""
     except Exception:
         return []
 
-def cruzar_formulario_1662_con_invoices(pagos_1662: list, filas: list) -> dict:
+def cruzar_formulario_1662_con_invoices(pagos_1662: list, filas: list, ya_cruzados: dict | None = None) -> dict:
+    ya_cruzados = ya_cruzados or {}
     resultado = {}
-    filas_pendientes = list(range(len(filas)))
+    filas_pendientes = [i for i in range(len(filas)) if i not in ya_cruzados]
+    ordenes_usadas = {str(v) for v in ya_cruzados.values()}
     for pago in pagos_1662:
+        if str(pago.get("n_orden", "")) in ordenes_usadas:
+            continue
         # Normalizar comprobante: quitar guiones, espacios, prefijos como INV
         comp_raw = pago.get("comprobante", "").replace(" ", "").replace("-", "").upper()
         comp_raw = re.sub(r"^INV", "", comp_raw)  # quitar prefijo INV de Google
@@ -732,16 +774,23 @@ def calcular_renta_por_proveedor(filas: list) -> list:
     return sorted(result, key=lambda x: x["Total S/. sin IGV"], reverse=True)
 
 
-def cruzar_pagos_con_invoices(pagos: list, filas: list) -> dict:
+def cruzar_pagos_con_invoices(pagos: list, filas: list, ya_cruzados: dict | None = None) -> dict:
     """
     Cruza los pagos SUNAT (montos redondos en soles) con los invoices por monto de IGV redondeado.
     Si dos invoices tienen el mismo IGV redondeado, el orden es intercambiable (mismo resultado).
+    Primero usa los pagos del Formulario 1662 (los del módulo de No Domiciliados) y después los demás,
+    para que un pago 1663 de otro tributo no le quite el N° de orden a un invoice.
     Retorna {indice_fila: numero_orden}
     """
+    ya_cruzados = ya_cruzados or {}
     resultado = {}
-    filas_pendientes = list(range(len(filas)))
+    filas_pendientes = [i for i in range(len(filas)) if i not in ya_cruzados]
+    ordenes_usadas = {str(v) for v in ya_cruzados.values()}
+    pagos = sorted(pagos, key=lambda p: 0 if str(p.get("formulario", "")) == "1662" else 1)
 
     for pago in pagos:
+        if str(pago.get("n_orden", "")) in ordenes_usadas:
+            continue
         monto_pago = redondear(pago["importe"])
 
         for idx in filas_pendientes:
@@ -1623,22 +1672,26 @@ with tab4:
             )
             if archivo_1662:
                 if st.button("🔄 Cruzar con Formulario 1662", type="primary", use_container_width=True):
-                    with st.spinner("Leyendo Formulario 1662..."):
-                        try:
-                            pagos_1662 = extraer_formulario_1662(archivo_1662.read())
-                        except Exception as e:
-                            st.error(f"Error: {e}")
-                            pagos_1662 = []
-
-                    if not pagos_1662:
-                        st.markdown('<div class="warning-box">⚠️ No se encontraron pagos en el PDF.</div>', unsafe_allow_html=True)
+                    bytes_1662 = archivo_1662.getvalue()
+                    pagos_1662 = []
+                    if es_reporte_declaraciones(bytes_1662):
+                        st.markdown('<div class="warning-box">⚠️ Este PDF es el <strong>Reporte de Declaraciones y Pagos</strong>, no el Resumen de Transacciones del Formulario 1662. Marca arriba la opción <strong>"📊 Detalle de Declaraciones y Pagos — Excel/PDF (método anterior)"</strong> y súbelo ahí.</div>', unsafe_allow_html=True)
                     else:
-                        cruce = cruzar_formulario_1662_con_invoices(pagos_1662, st.session_state.filas)
+                        with st.spinner("Leyendo Formulario 1662..."):
+                            try:
+                                pagos_1662 = extraer_formulario_1662(bytes_1662)
+                            except Exception as e:
+                                st.error(f"Error: {e}")
+                        if not pagos_1662:
+                            st.markdown('<div class="warning-box">⚠️ No se encontraron pagos en el PDF. Si es el reporte "Detalle de Declaraciones y Pagos", usa la otra opción de arriba.</div>', unsafe_allow_html=True)
+
+                    if pagos_1662:
+                        cruce = cruzar_formulario_1662_con_invoices(pagos_1662, st.session_state.filas, st.session_state.nps_cruzados)
                         for idx, n_orden in cruce.items():
                             st.session_state.filas[idx]["nac"] = f"16630-{n_orden}"
-                        st.session_state.nps_cruzados = cruce
+                        st.session_state.nps_cruzados = {**st.session_state.nps_cruzados, **cruce}
 
-                        st.markdown(f'<div class="success-box">✅ Se cruzaron <strong>{len(cruce)}</strong> de {len(st.session_state.filas)} invoices con número de orden.</div>', unsafe_allow_html=True)
+                        st.markdown(f'<div class="success-box">✅ Se cruzaron <strong>{len(cruce)}</strong> invoice(s) nuevos con número de orden ({len(st.session_state.nps_cruzados)} de {len(st.session_state.filas)} en total).</div>', unsafe_allow_html=True)
 
                         st.markdown("**Pagos detectados:**")
                         st.dataframe(pd.DataFrame(pagos_1662), use_container_width=True, hide_index=True)
@@ -1657,28 +1710,33 @@ with tab4:
 
         else:
             st.markdown('<div class="info-box">ℹ️ Descarga el reporte desde SUNAT Operaciones en Línea → Consultas → Detalle de Declaraciones y Pagos. Acepta PDF y Excel (.xls/.xlsx).</div>', unsafe_allow_html=True)
-            archivo_detalle = st.file_uploader(
-                "Reporte 'Detalle de Declaraciones y Pagos' (PDF o Excel)",
-                type=["pdf", "xls", "xlsx"], key="detalle_uploader"
+            archivos_detalle = st.file_uploader(
+                "Reporte 'Detalle de Declaraciones y Pagos' (PDF y/o Excel, puedes subir ambos)",
+                type=["pdf", "xls", "xlsx"], accept_multiple_files=True, key="detalle_uploader"
             )
-            if archivo_detalle:
+            if archivos_detalle:
                 if st.button("🔄 Cruzar pagos con invoices", type="primary", use_container_width=True):
                     with st.spinner("Leyendo reporte SUNAT..."):
-                        try:
-                            pagos = extraer_detalle_declaraciones(archivo_detalle.read(), archivo_detalle.name)
-                        except Exception as e:
-                            st.error(f"Error al leer el archivo: {e}")
-                            pagos = []
+                        pagos, ordenes_vistas = [], set()
+                        for archivo_detalle in archivos_detalle:
+                            try:
+                                for pago in extraer_detalle_declaraciones(archivo_detalle.getvalue(), archivo_detalle.name):
+                                    # El PDF y el Excel traen los mismos pagos: cada N° de orden se usa una vez
+                                    if str(pago.get("n_orden")) not in ordenes_vistas:
+                                        ordenes_vistas.add(str(pago.get("n_orden")))
+                                        pagos.append(pago)
+                            except Exception as e:
+                                st.error(f"Error al leer {archivo_detalle.name}: {e}")
 
                     if not pagos:
                         st.markdown('<div class="warning-box">⚠️ No se encontraron pagos tipo "BOLETA DE PAGO - NPS" en el archivo.</div>', unsafe_allow_html=True)
                     else:
-                        cruce = cruzar_pagos_con_invoices(pagos, st.session_state.filas)
+                        cruce = cruzar_pagos_con_invoices(pagos, st.session_state.filas, st.session_state.nps_cruzados)
                         for idx, n_orden in cruce.items():
                             st.session_state.filas[idx]["nac"] = f"16630-{n_orden}"
-                        st.session_state.nps_cruzados = cruce
+                        st.session_state.nps_cruzados = {**st.session_state.nps_cruzados, **cruce}
 
-                        st.markdown(f'<div class="success-box">✅ Se cruzaron <strong>{len(cruce)}</strong> de {len(st.session_state.filas)} invoices con número de orden.</div>', unsafe_allow_html=True)
+                        st.markdown(f'<div class="success-box">✅ Se cruzaron <strong>{len(cruce)}</strong> invoice(s) nuevos con número de orden ({len(st.session_state.nps_cruzados)} de {len(st.session_state.filas)} en total).</div>', unsafe_allow_html=True)
                         st.markdown("**Pagos detectados:**")
                         st.dataframe(pd.DataFrame(pagos), use_container_width=True, hide_index=True)
 
