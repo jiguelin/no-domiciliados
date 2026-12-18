@@ -130,6 +130,7 @@ if APP_PASSWORD and not st.session_state.get("acceso_ok"):
 # ── Base de datos Neon (Postgres) para guardar trabajos ───────────────────────
 DATABASE_URL = leer_secreto("DATABASE_URL")
 TABLA_TRABAJOS = "trabajos_no_domiciliados"
+TABLA_TC = "tipos_cambio_sunat"  # global: un tipo de cambio por mes para todas las empresas
 
 def db_conectar():
     import psycopg
@@ -147,6 +148,12 @@ def db_preparar(url: str) -> bool:
                 n_invoices  INTEGER NOT NULL DEFAULT 0,
                 actualizado TIMESTAMPTZ NOT NULL DEFAULT now(),
                 PRIMARY KEY (empresa, periodo)
+            )""")
+        con.execute(f"""
+            CREATE TABLE IF NOT EXISTS {TABLA_TC} (
+                periodo     TEXT PRIMARY KEY,
+                valores     JSONB NOT NULL,
+                actualizado TIMESTAMPTZ NOT NULL DEFAULT now()
             )""")
     return True
 
@@ -192,6 +199,30 @@ def db_abrir(empresa: str, periodo: str) -> dict | None:
             f"SELECT datos FROM {TABLA_TRABAJOS} WHERE empresa = %s AND periodo = %s", (empresa, periodo)
         ).fetchone()
     return fila[0] if fila else None
+
+def db_guardar_tc(periodo: str, tc: dict):
+    from psycopg.types.json import Jsonb
+    with db_conectar() as con:
+        con.execute(f"""
+            INSERT INTO {TABLA_TC} (periodo, valores, actualizado) VALUES (%s, %s, now())
+            ON CONFLICT (periodo) DO UPDATE SET valores = EXCLUDED.valores, actualizado = now()
+        """, (periodo, Jsonb({str(k): float(v) for k, v in tc.items()})))
+    db_leer_tc.clear()
+    db_listar_tc.clear()
+
+@st.cache_data(ttl=300, show_spinner=False)
+def db_leer_tc(url: str, periodo: str):
+    """Devuelve ({dia: tc}, fecha de actualización) o (None, None)."""
+    with db_conectar() as con:
+        fila = con.execute(f"SELECT valores, actualizado FROM {TABLA_TC} WHERE periodo = %s", (periodo,)).fetchone()
+    if not fila:
+        return None, None
+    return {int(k): float(v) for k, v in fila[0].items()}, fila[1]
+
+@st.cache_data(ttl=300, show_spinner=False)
+def db_listar_tc(url: str) -> list:
+    with db_conectar() as con:
+        return [r[0] for r in con.execute(f"SELECT periodo FROM {TABLA_TC} ORDER BY periodo DESC").fetchall()]
 
 def db_eliminar(empresa: str, periodo: str):
     with db_conectar() as con:
@@ -244,6 +275,7 @@ def abrir_trabajo(empresa: str, periodo: str):
     }
     st.session_state.tc_archivo = None
     st.session_state.tc_error = None
+    st.session_state.tc_periodo = None
     st.session_state.setdefault("huellas_guardadas", {})[f"{empresa}|{periodo}"] = huella(datos_de_empresa(empresa))
 
 DB_ACTIVA = False
@@ -405,13 +437,13 @@ def calcular_fila(usd: float, tc: float) -> dict:
     }
 
 # ── Extracción con IA ─────────────────────────────────────────────────────────
-def extraer_tipo_cambio(pdf_bytes: bytes) -> dict:
-    """Lee el PDF de tipo de cambio SUNAT y devuelve {dia: tc_venta}."""
+def extraer_tipo_cambio(pdf_bytes: bytes) -> tuple[dict, str]:
+    """Lee el PDF de tipo de cambio SUNAT y devuelve ({dia: tc_venta}, periodo aaaamm o "")."""
     b64 = pdf_to_base64(pdf_bytes)
     prompt = """Extrae el tipo de cambio VENTA de cada día del mes de este PDF de SUNAT.
 Responde SOLO con JSON válido sin markdown, formato exacto:
-{"1": 3.495, "2": 3.467, ...}
-Solo incluye los días que tienen valor. Usa punto decimal.
+{"periodo": "202611", "valores": {"1": 3.495, "2": 3.467, ...}}
+"periodo" es el año y mes del reporte (aaaamm). En "valores" solo incluye los días que tienen valor. Usa punto decimal.
 Si el documento NO es un reporte de tipo de cambio (por ejemplo, es una factura o invoice),
 responde exactamente: {"error": "NO_ES_TIPO_CAMBIO", "documento": "qué tipo de documento es"}"""
 
@@ -439,8 +471,12 @@ responde exactamente: {"error": "NO_ES_TIPO_CAMBIO", "documento": "qué tipo de 
             f"Este PDF no es el reporte de tipo de cambio de SUNAT (parece: {doc}). "
             "Las facturas se suben en el Paso 2 — Invoices."
         )
+    periodo_pdf = str(raw.get("periodo") or "").strip()
+    if not re.fullmatch(r"20\d{2}(0[1-9]|1[0-2])", periodo_pdf):
+        periodo_pdf = ""
+    valores = raw.get("valores") if isinstance(raw.get("valores"), dict) else raw
     tc = {}
-    for k, v in raw.items():
+    for k, v in valores.items():
         try:
             # El TC siempre tiene decimales: "3,467" significa 3.467
             tc[int(k)] = float(str(v).strip().replace(",", "."))
@@ -448,7 +484,7 @@ responde exactamente: {"error": "NO_ES_TIPO_CAMBIO", "documento": "qué tipo de 
             continue
     if not tc:
         raise ValueError("No se encontraron valores de tipo de cambio en el PDF.")
-    return tc
+    return tc, periodo_pdf
 
 def extraer_invoice(pdf_bytes: bytes, tc_dict: dict, empresa: str) -> dict:
     """Extrae datos de un PDF de invoice usando Claude. Lanza ValueError con el motivo si falla."""
@@ -1190,6 +1226,8 @@ with st.sidebar:
             st.session_state.nps_cruzados = {}
             st.session_state.tc_archivo = None
             st.session_state.tc_error = None
+            st.session_state.tc_periodo = None  # al volver a cargar se toma el tipo de cambio global del mes
+            st.session_state.tc_aviso = None
             st.rerun()
         if DB_ACTIVA:
             st.caption("Limpiar todo solo vacía la pantalla: lo guardado en Neon se mantiene.")
@@ -1273,13 +1311,40 @@ tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
 # ═══════════════════════════════════════════════════════════════════════════════
 # TAB 1 — Tipo de cambio
 # ═══════════════════════════════════════════════════════════════════════════════
+# ── Tipo de cambio global (Neon): se carga solo según el mes de la barra lateral ──
+PERIODO_TC = periodo_sugerido(st.session_state.mes_activo, st.session_state.filas)
+NOMBRES_MES = ["", "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
+               "agosto", "setiembre", "octubre", "noviembre", "diciembre"]
+
+def nombre_periodo(periodo: str) -> str:
+    if re.fullmatch(r"\d{6}", str(periodo or "")):
+        return f"{NOMBRES_MES[int(periodo[4:])]} {periodo[:4]}"
+    return str(periodo or "")
+
+if DB_ACTIVA and PERIODO_TC and st.session_state.get("tc_periodo") != PERIODO_TC:
+    try:
+        tc_global, tc_fecha = db_leer_tc(DATABASE_URL, PERIODO_TC)
+    except Exception:
+        tc_global, tc_fecha = None, None
+    if tc_global:
+        st.session_state.tipo_cambio = tc_global
+        st.session_state.tc_periodo = PERIODO_TC
+        st.session_state.tc_origen = f"Neon · guardado el {tc_fecha.astimezone(ZoneInfo('America/Lima')).strftime('%d/%m/%Y %H:%M')}"
+        st.session_state.tc_error = None
+
 with tab1:
-    st.markdown('<div class="step-card"><h3>📄 Paso 1 — Tipo de cambio SUNAT</h3>Sube el PDF mensual de tipo de cambio que descargas de SUNAT. La IA extrae todos los valores automáticamente.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="step-card"><h3>📄 Paso 1 — Tipo de cambio SUNAT</h3>Sube el PDF mensual de tipo de cambio que descargas de SUNAT. Se guarda para <b>todas las empresas</b>: el mismo mes no hay que subirlo otra vez.</div>', unsafe_allow_html=True)
 
     col1, col2 = st.columns([1, 1])
     with col1:
+        tc_listo = bool(st.session_state.tipo_cambio) and st.session_state.get("tc_periodo") == PERIODO_TC
+        if tc_listo and st.session_state.get("tc_origen", "").startswith("Neon"):
+            st.markdown(f'<div class="success-box">✅ Tipo de cambio de <strong>{nombre_periodo(PERIODO_TC)}</strong> cargado automáticamente ({st.session_state.tc_origen}). No necesitas subirlo.</div>', unsafe_allow_html=True)
+        elif st.session_state.tipo_cambio and st.session_state.get("tc_periodo") and st.session_state.tc_periodo != PERIODO_TC:
+            st.markdown(f'<div class="warning-box">⚠️ El tipo de cambio cargado es de <strong>{nombre_periodo(st.session_state.tc_periodo)}</strong>, pero el mes de la barra lateral es <strong>{nombre_periodo(PERIODO_TC) or st.session_state.mes_activo}</strong>. Sube el PDF de ese mes.</div>', unsafe_allow_html=True)
+
         pdf_tc = st.file_uploader(
-            "PDF Tipo de Cambio SUNAT (solo 1 archivo)",
+            "Subir o reemplazar PDF Tipo de Cambio SUNAT (solo 1 archivo)" if tc_listo else "PDF Tipo de Cambio SUNAT (solo 1 archivo)",
             type=["pdf"], key="tc_uploader",
             help="Aquí va SOLO el PDF de tipo de cambio del mes. Las facturas se suben en el Paso 2."
         )
@@ -1290,17 +1355,44 @@ with tab1:
             if st.session_state.get("tc_archivo") != firma_tc:
                 with st.spinner("Extrayendo tipo de cambio..."):
                     try:
-                        tc_dict = extraer_tipo_cambio(pdf_tc.getvalue())
+                        tc_dict, periodo_pdf = extraer_tipo_cambio(pdf_tc.getvalue())
+                        periodo_guardar = periodo_pdf or PERIODO_TC
                         st.session_state.tipo_cambio = tc_dict
+                        st.session_state.tc_periodo = periodo_guardar
                         st.session_state.tc_archivo = firma_tc
                         st.session_state.tc_error = None
+                        st.session_state.tc_origen = "PDF subido"
+                        st.session_state.tc_aviso = None
+                        if DB_ACTIVA and periodo_guardar:
+                            try:
+                                db_guardar_tc(periodo_guardar, tc_dict)
+                                st.session_state.tc_origen = "PDF subido · guardado en Neon para todas las empresas"
+                            except Exception as e:
+                                st.session_state.tc_aviso = f"No se pudo guardar en Neon: {e}"
+                        elif DB_ACTIVA:
+                            st.session_state.tc_aviso = "No se pudo saber de qué mes es el PDF, así que no se guardó para las demás empresas. Revisa el campo Mes / período."
+                        if periodo_pdf and PERIODO_TC and periodo_pdf != PERIODO_TC:
+                            st.session_state.tc_aviso = (
+                                f"El PDF es de {nombre_periodo(periodo_pdf)}, pero el mes de la barra lateral es "
+                                f"{nombre_periodo(PERIODO_TC)}. Se guardó como {nombre_periodo(periodo_pdf)}."
+                            )
                     except Exception as e:
                         st.session_state.tc_archivo = firma_tc
                         st.session_state.tc_error = str(e)
             if st.session_state.get("tc_error"):
                 st.error(f"⚠️ {st.session_state.tc_error}")
             elif st.session_state.tipo_cambio:
-                st.markdown('<div class="success-box">✅ Tipo de cambio cargado correctamente.</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="success-box">✅ Tipo de cambio de {nombre_periodo(st.session_state.get("tc_periodo")) or "el mes"} cargado ({st.session_state.get("tc_origen", "PDF subido")}).</div>', unsafe_allow_html=True)
+            if st.session_state.get("tc_aviso"):
+                st.warning(st.session_state.tc_aviso)
+
+        if DB_ACTIVA:
+            try:
+                meses_tc = db_listar_tc(DATABASE_URL)
+            except Exception:
+                meses_tc = []
+            if meses_tc:
+                st.caption("Meses con tipo de cambio guardado: " + ", ".join(nombre_periodo(m) for m in meses_tc))
 
     with col2:
         if st.session_state.tipo_cambio:
