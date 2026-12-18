@@ -193,6 +193,23 @@ def expandir_archivos(archivos) -> tuple[list, list]:
             avisos.append(f"{nombre}: no es PDF ni ZIP, se ignoró.")
     return pdfs, avisos
 
+def normalizar_comprobante(numero) -> str:
+    """
+    Deja el N° de comprobante con UNA sola serie, como exige el SIRE de SUNAT.
+    Si tiene 3 partes y la primera son solo letras (prefijo del proveedor), se quita:
+      FBADS-702-106823354 -> 702-106823354
+      MV-431-100002720    -> 431-100002720
+      62A8E305-0014       -> 62A8E305-0014 (sin cambios)
+    """
+    s = re.sub(r"\s*-\s*", "-", str(numero or "").strip().upper())
+    partes = [p for p in s.split("-") if p]
+    if len(partes) >= 3 and partes[0].isalpha():
+        partes = partes[1:]
+    if len(partes) > 2:
+        # Por si queda más de una serie: serie = primera parte, número = el resto junto
+        partes = [partes[0], "".join(partes[1:])]
+    return "-".join(partes)
+
 def get_tc(fecha_str: str, tc_dict: dict) -> float:
     """
     Devuelve el tipo de cambio venta para una fecha dada.
@@ -333,7 +350,7 @@ IMPORTANTE:
             "pais": data.get("pais", ""),
             "domicilio": data.get("domicilio", ""),
             "vat": data.get("vat", ""),
-            "invoice": data.get("invoice", ""),
+            "invoice": normalizar_comprobante(data.get("invoice", "")),
             "nac": "16630-",
             "usd": usd,
             "tc": tc,
@@ -1217,7 +1234,7 @@ with tab3:
                         "pais": m_pais,
                         "domicilio": m_domicilio,
                         "vat": m_vat,
-                        "invoice": m_invoice,
+                        "invoice": normalizar_comprobante(m_invoice),
                         "nac": "16630-",
                         "usd": m_usd,
                         "tc": m_tc,
