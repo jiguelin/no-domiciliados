@@ -16,6 +16,7 @@ from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, 
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_CENTER, TA_RIGHT
 import os
+import zipfile
 
 # ── Configuración de página ──────────────────────────────────────────────────
 st.set_page_config(
@@ -117,14 +118,95 @@ if "nps_cruzados" not in st.session_state:
 def pdf_to_base64(file_bytes: bytes) -> str:
     return base64.standard_b64encode(file_bytes).decode("utf-8")
 
-def get_tc(fecha_str: str, tc_dict: dict) -> float:
-    """Devuelve el tipo de cambio venta para una fecha dada."""
+def parse_json_ia(text: str):
+    """Extrae el JSON de la respuesta de la IA aunque venga con texto o ```json alrededor."""
+    text = (text or "").strip()
+    text = re.sub(r"```(?:json)?", "", text).strip()
     try:
-        d = datetime.strptime(fecha_str, "%Y-%m-%d")
-        day = d.day
-        return tc_dict.get(day, 0.0)
-    except:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    # Buscar el primer bloque {...} o [...] dentro del texto
+    for abre, cierra in (("{", "}"), ("[", "]")):
+        ini, fin = text.find(abre), text.rfind(cierra)
+        if ini != -1 and fin > ini:
+            try:
+                return json.loads(text[ini:fin + 1])
+            except json.JSONDecodeError:
+                continue
+    resumen = text[:200].replace("\n", " ")
+    raise ValueError(f"La IA no devolvió datos legibles. Respuesta: «{resumen}»")
+
+def parse_monto(valor) -> float:
+    """Convierte '244,96', '1.234,56', '1,234.56', '$ 244.96' o 244.96 a float."""
+    if isinstance(valor, (int, float)):
+        return float(valor)
+    s = re.sub(r"[^\d,.\-]", "", str(valor or ""))
+    if not s:
         return 0.0
+    if "," in s and "." in s:
+        # El separador que aparece al final es el decimal
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        partes = s.split(",")
+        s = s.replace(",", ".") if len(partes[-1]) in (1, 2) else s.replace(",", "")
+    return float(s)
+
+def expandir_archivos(archivos) -> tuple[list, list]:
+    """
+    Recibe los archivos subidos (PDFs y/o ZIPs) y devuelve:
+      - lista de (nombre, bytes) con todos los PDFs (los de dentro de los ZIP incluidos)
+      - lista de avisos (archivos ignorados o ZIP dañados)
+    """
+    pdfs, avisos = [], []
+    vistos = set()
+    for f in archivos:
+        nombre = f.name
+        data = f.getvalue()
+        if nombre.lower().endswith(".zip"):
+            try:
+                with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                    for info in zf.infolist():
+                        interno = info.filename
+                        base = interno.replace("\\", "/").split("/")[-1]
+                        if info.is_dir() or "__MACOSX" in interno or base.startswith("."):
+                            continue
+                        if not base.lower().endswith(".pdf"):
+                            avisos.append(f"{nombre} → {base}: no es PDF, se ignoró.")
+                            continue
+                        contenido = zf.read(info)
+                        if contenido in vistos:
+                            continue
+                        vistos.add(contenido)
+                        pdfs.append((f"{nombre} → {base}", contenido))
+            except zipfile.BadZipFile:
+                avisos.append(f"{nombre}: el ZIP está dañado o no es un ZIP válido.")
+        elif nombre.lower().endswith(".pdf"):
+            if data in vistos:
+                continue
+            vistos.add(data)
+            pdfs.append((nombre, data))
+        else:
+            avisos.append(f"{nombre}: no es PDF ni ZIP, se ignoró.")
+    return pdfs, avisos
+
+def get_tc(fecha_str: str, tc_dict: dict) -> float:
+    """
+    Devuelve el tipo de cambio venta para una fecha dada.
+    Si ese día no hay publicación (domingos, feriados), usa el último TC publicado
+    antes de esa fecha dentro del mes, como indica SUNAT.
+    """
+    try:
+        day = datetime.strptime(fecha_str, "%Y-%m-%d").day
+    except (TypeError, ValueError):
+        return 0.0
+    for d in range(day, 0, -1):
+        if tc_dict.get(d):
+            return tc_dict[d]
+    return 0.0
 
 def calcular_fila(usd: float, tc: float) -> dict:
     sin_igv = round(usd * tc, 2)
@@ -149,8 +231,10 @@ def extraer_tipo_cambio(pdf_bytes: bytes) -> dict:
     prompt = """Extrae el tipo de cambio VENTA de cada día del mes de este PDF de SUNAT.
 Responde SOLO con JSON válido sin markdown, formato exacto:
 {"1": 3.495, "2": 3.467, ...}
-Solo incluye los días que tienen valor. Usa punto decimal."""
-    
+Solo incluye los días que tienen valor. Usa punto decimal.
+Si el documento NO es un reporte de tipo de cambio (por ejemplo, es una factura o invoice),
+responde exactamente: {"error": "NO_ES_TIPO_CAMBIO", "documento": "qué tipo de documento es"}"""
+
     resp = client.messages.create(
         model="claude-sonnet-4-6",
         max_tokens=1000,
@@ -162,13 +246,32 @@ Solo incluye los días que tienen valor. Usa punto decimal."""
             ]
         }]
     )
-    text = resp.content[0].text.strip()
-    text = re.sub(r"```json|```", "", text).strip()
-    raw = json.loads(text)
-    return {int(k): float(v) for k, v in raw.items()}
+    try:
+        raw = parse_json_ia(resp.content[0].text)
+    except ValueError:
+        raise ValueError(
+            "No se pudo leer el tipo de cambio. ¿Seguro que es el PDF de tipo de cambio de SUNAT? "
+            "Las facturas se suben en el Paso 2 — Invoices."
+        )
+    if not isinstance(raw, dict) or "error" in raw:
+        doc = raw.get("documento", "otro documento") if isinstance(raw, dict) else "otro documento"
+        raise ValueError(
+            f"Este PDF no es el reporte de tipo de cambio de SUNAT (parece: {doc}). "
+            "Las facturas se suben en el Paso 2 — Invoices."
+        )
+    tc = {}
+    for k, v in raw.items():
+        try:
+            # El TC siempre tiene decimales: "3,467" significa 3.467
+            tc[int(k)] = float(str(v).strip().replace(",", "."))
+        except (TypeError, ValueError):
+            continue
+    if not tc:
+        raise ValueError("No se encontraron valores de tipo de cambio en el PDF.")
+    return tc
 
-def extraer_invoice(pdf_bytes: bytes, tc_dict: dict, empresa: str) -> dict | None:
-    """Extrae datos de un PDF de invoice usando Claude."""
+def extraer_invoice(pdf_bytes: bytes, tc_dict: dict, empresa: str) -> dict:
+    """Extrae datos de un PDF de invoice usando Claude. Lanza ValueError con el motivo si falla."""
     b64 = pdf_to_base64(pdf_bytes)
     prompt = f"""Extrae los datos de esta factura del exterior. Responde SOLO con JSON válido sin markdown:
 {{
@@ -185,7 +288,14 @@ def extraer_invoice(pdf_bytes: bytes, tc_dict: dict, empresa: str) -> dict | Non
 IMPORTANTE:
 - El campo monto_original es el monto EXACTO como aparece en la factura (puede ser USD o PEN/soles).
 - El campo moneda_original indica la moneda: "USD" si está en dólares, "PEN" si está en soles peruanos.
-- NO conviertas monedas, solo extrae el monto original y la moneda."""
+- NO conviertas monedas, solo extrae el monto original y la moneda.
+- monto_original es el TOTAL de la factura (en Meta/Facebook es el importe "Pagado"; en Google es el "Total").
+  Escríbelo como número con punto decimal: "244,96 $" → 244.96.
+- El emisor es el proveedor del exterior (ej. Meta Platforms Ireland Limited, Google Ireland Limited),
+  NO el cliente peruano que recibe la factura.
+- fecha es la fecha de la factura o del pago (ej. "22 nov. 2026" → "2026-11-22").
+- invoice es el número de factura completo (ej. "FBADS-702-106864981").
+- Si el documento NO es una factura, responde: {{"error": "NO_ES_FACTURA", "documento": "qué es"}}"""
 
     resp = client.messages.create(
         model="claude-sonnet-4-6",
@@ -198,12 +308,14 @@ IMPORTANTE:
             ]
         }]
     )
-    text = resp.content[0].text.strip()
-    text = re.sub(r"```json|```", "", text).strip()
+    data = parse_json_ia(resp.content[0].text)
+    if not isinstance(data, dict):
+        raise ValueError("La IA devolvió un formato inesperado.")
+    if "error" in data:
+        raise ValueError(f"No parece una factura (parece: {data.get('documento', 'otro documento')}).")
     try:
-        data = json.loads(text)
-        monto_original = float(data.get("monto_original", 0))
-        moneda = data.get("moneda_original", "USD").upper()
+        monto_original = parse_monto(data.get("monto_original", 0))
+        moneda = str(data.get("moneda_original") or "USD").upper()
         fecha = data.get("fecha", "")
         tc = get_tc(fecha, tc_dict)
 
@@ -226,11 +338,10 @@ IMPORTANTE:
             "usd": usd,
             "tc": tc,
             **calcs,
-            "estado": "OK",
+            "estado": "OK" if tc > 0 else "REVISAR T.C.",
         }
-    except Exception as e:
-        st.warning(f"No se pudo procesar un invoice: {e}")
-        return None
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"Datos incompletos en la factura: {e}")
 
 def extraer_detalle_declaraciones(file_bytes: bytes, filename: str) -> list:
     """
@@ -351,10 +462,8 @@ Responde SOLO con JSON válido sin markdown, en este formato exacto:
         max_tokens=2000,
         messages=[{"role": "user", "content": [content_block, {"type": "text", "text": prompt}]}]
     )
-    text = resp.content[0].text.strip()
-    text = re.sub(r"```json|```", "", text).strip()
     try:
-        data = json.loads(text)
+        data = parse_json_ia(resp.content[0].text)
         for d in data:
             d["importe"] = int(round(float(d["importe"])))
         return data
@@ -387,10 +496,8 @@ El importe siempre es numero entero en soles."""
             {"type": "text", "text": prompt}
         ]}]
     )
-    text = resp.content[0].text.strip()
-    text = re.sub(r"```json|```", "", text).strip()
     try:
-        data = json.loads(text)
+        data = parse_json_ia(resp.content[0].text)
         for d in data:
             d["importe"] = int(round(float(d["importe"])))
         return data
@@ -784,6 +891,8 @@ with st.sidebar:
             st.session_state.filas = []
             st.session_state.tipo_cambio = {}
             st.session_state.nps_cruzados = {}
+            st.session_state.tc_archivo = None
+            st.session_state.tc_error = None
             st.rerun()
     
     st.divider()
@@ -791,7 +900,7 @@ with st.sidebar:
     st.markdown("""
 1. Configura empresa y mes
 2. Sube el PDF de tipo de cambio SUNAT
-3. Sube los PDFs de invoices
+3. Sube los PDFs de invoices (o un ZIP con todos)
 4. Revisa y edita la tabla
 5. Sube el reporte "Detalle de Declaraciones y Pagos" de SUNAT para llenar N° orden
 6. Descarga el Excel
@@ -815,16 +924,29 @@ with tab1:
 
     col1, col2 = st.columns([1, 1])
     with col1:
-        pdf_tc = st.file_uploader("PDF Tipo de Cambio SUNAT", type=["pdf"], key="tc_uploader")
-        
+        pdf_tc = st.file_uploader(
+            "PDF Tipo de Cambio SUNAT (solo 1 archivo)",
+            type=["pdf"], key="tc_uploader",
+            help="Aquí va SOLO el PDF de tipo de cambio del mes. Las facturas se suben en el Paso 2."
+        )
+
         if pdf_tc:
-            with st.spinner("Extrayendo tipo de cambio..."):
-                try:
-                    tc_dict = extraer_tipo_cambio(pdf_tc.read())
-                    st.session_state.tipo_cambio = tc_dict
-                    st.markdown('<div class="success-box">✅ Tipo de cambio cargado correctamente.</div>', unsafe_allow_html=True)
-                except Exception as e:
-                    st.error(f"Error al procesar: {e}")
+            # Evita volver a llamar a la IA en cada recarga si es el mismo archivo
+            firma_tc = (pdf_tc.name, pdf_tc.size)
+            if st.session_state.get("tc_archivo") != firma_tc:
+                with st.spinner("Extrayendo tipo de cambio..."):
+                    try:
+                        tc_dict = extraer_tipo_cambio(pdf_tc.getvalue())
+                        st.session_state.tipo_cambio = tc_dict
+                        st.session_state.tc_archivo = firma_tc
+                        st.session_state.tc_error = None
+                    except Exception as e:
+                        st.session_state.tc_archivo = firma_tc
+                        st.session_state.tc_error = str(e)
+            if st.session_state.get("tc_error"):
+                st.error(f"⚠️ {st.session_state.tc_error}")
+            elif st.session_state.tipo_cambio:
+                st.markdown('<div class="success-box">✅ Tipo de cambio cargado correctamente.</div>', unsafe_allow_html=True)
 
     with col2:
         if st.session_state.tipo_cambio:
@@ -841,42 +963,75 @@ with tab1:
 # TAB 2 — Invoices
 # ═══════════════════════════════════════════════════════════════════════════════
 with tab2:
-    st.markdown('<div class="step-card"><h3>📥 Paso 2 — Subir invoices</h3>Sube todos los PDFs de facturas del mes. La IA extrae automáticamente los datos de cada uno.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="step-card"><h3>📥 Paso 2 — Subir invoices</h3>Sube los PDFs de facturas del mes, o un ZIP con todos los PDFs adentro. La IA extrae automáticamente los datos de cada uno.</div>', unsafe_allow_html=True)
 
     if not st.session_state.tipo_cambio:
         st.markdown('<div class="warning-box">⚠️ Primero carga el tipo de cambio SUNAT en el Paso 1.</div>', unsafe_allow_html=True)
     else:
-        pdfs_invoices = st.file_uploader(
-            "PDFs de invoices (puedes subir varios a la vez)",
-            type=["pdf"],
+        archivos_invoices = st.file_uploader(
+            "PDFs de invoices o un ZIP con los PDFs (puedes subir varios a la vez)",
+            type=["pdf", "zip"],
             accept_multiple_files=True,
             key="invoices_uploader"
         )
 
-        if pdfs_invoices:
+        if archivos_invoices:
             empresa_actual = st.session_state.empresa_activa
-            st.info(f"Se procesarán {len(pdfs_invoices)} invoice(s) para la empresa **{empresa_actual}**")
-            
-            if st.button("🤖 Procesar invoices con IA", type="primary", use_container_width=True):
+            pdfs_invoices, avisos_zip = expandir_archivos(archivos_invoices)
+            for aviso in avisos_zip:
+                st.warning(aviso)
+
+            if not pdfs_invoices:
+                st.markdown('<div class="warning-box">⚠️ No se encontraron PDFs en lo que subiste.</div>', unsafe_allow_html=True)
+            else:
+                st.info(f"Se procesarán {len(pdfs_invoices)} invoice(s) para la empresa **{empresa_actual}**")
+                with st.expander("Ver lista de PDFs"):
+                    for nombre, _ in pdfs_invoices:
+                        st.markdown(f"- {nombre}")
+
+            if pdfs_invoices and st.button("🤖 Procesar invoices con IA", type="primary", use_container_width=True):
                 progress = st.progress(0)
                 status = st.empty()
                 nuevos = 0
-                
-                for i, pdf_file in enumerate(pdfs_invoices):
-                    status.markdown(f"Procesando **{pdf_file.name}**...")
-                    result = extraer_invoice(
-                        pdf_file.read(),
-                        st.session_state.tipo_cambio,
-                        empresa_actual
-                    )
-                    if result:
-                        st.session_state.filas.append(result)
-                        nuevos += 1
+                fallidos = []
+                duplicados = []
+                sin_tc = []
+                ya_cargados = {
+                    (f["empresa"], str(f.get("invoice", "")).strip().upper())
+                    for f in st.session_state.filas if f.get("invoice")
+                }
+
+                for i, (nombre, contenido) in enumerate(pdfs_invoices):
+                    status.markdown(f"Procesando **{nombre}**...")
+                    try:
+                        result = extraer_invoice(contenido, st.session_state.tipo_cambio, empresa_actual)
+                        clave = (empresa_actual, str(result.get("invoice", "")).strip().upper())
+                        if clave[1] and clave in ya_cargados:
+                            duplicados.append(f"{nombre} ({result['invoice']})")
+                        else:
+                            st.session_state.filas.append(result)
+                            ya_cargados.add(clave)
+                            nuevos += 1
+                            if result["tc"] <= 0:
+                                sin_tc.append(f"{nombre} (fecha {result['fecha'] or 'no detectada'})")
+                    except Exception as e:
+                        fallidos.append((nombre, str(e)))
                     progress.progress((i + 1) / len(pdfs_invoices))
-                
+
                 status.empty()
                 progress.empty()
-                st.markdown(f'<div class="success-box">✅ Se procesaron <strong>{nuevos}</strong> invoice(s) correctamente. Ve al Paso 3 para revisar.</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="success-box">✅ Se procesaron <strong>{nuevos}</strong> de {len(pdfs_invoices)} invoice(s) correctamente. Ve al Paso 3 para revisar.</div>', unsafe_allow_html=True)
+                if duplicados:
+                    st.warning("Ya estaban cargados (no se duplicaron): " + "; ".join(duplicados))
+                if sin_tc:
+                    st.warning(
+                        "No se encontró tipo de cambio para estas fechas (¿factura de otro mes?). "
+                        "Corrige el T.C. en el Paso 3: " + "; ".join(sin_tc)
+                    )
+                if fallidos:
+                    st.error(f"❌ {len(fallidos)} archivo(s) no se pudieron leer:")
+                    for nombre, motivo in fallidos:
+                        st.markdown(f"- **{nombre}**: {motivo}")
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # TAB 3 — Revisar tabla
