@@ -17,6 +17,8 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_CENTER, TA_RIGHT
 import os
 import zipfile
+import hashlib
+from zoneinfo import ZoneInfo
 import unicodedata
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -103,6 +105,154 @@ if not API_KEY:
     st.stop()
 
 client = anthropic.Anthropic(api_key=API_KEY)
+
+# ── Contraseña opcional (recomendada si se guardan datos en Neon) ─────────────
+def leer_secreto(nombre: str) -> str:
+    valor = os.environ.get(nombre, "")
+    if not valor:
+        try:
+            valor = st.secrets.get(nombre, "")
+        except Exception:
+            valor = ""
+    return str(valor or "").strip()
+
+APP_PASSWORD = leer_secreto("APP_PASSWORD")
+if APP_PASSWORD and not st.session_state.get("acceso_ok"):
+    st.markdown("### 🔒 Facturas del Exterior")
+    clave = st.text_input("Contraseña", type="password")
+    if clave:
+        if clave == APP_PASSWORD:
+            st.session_state.acceso_ok = True
+            st.rerun()
+        st.error("Contraseña incorrecta.")
+    st.stop()
+
+# ── Base de datos Neon (Postgres) para guardar trabajos ───────────────────────
+DATABASE_URL = leer_secreto("DATABASE_URL")
+TABLA_TRABAJOS = "trabajos_no_domiciliados"
+
+def db_conectar():
+    import psycopg
+    return psycopg.connect(DATABASE_URL, connect_timeout=15, autocommit=True)
+
+@st.cache_resource(show_spinner=False)
+def db_preparar(url: str) -> bool:
+    """Crea la tabla la primera vez. Cada trabajo = una empresa + un periodo."""
+    with db_conectar() as con:
+        con.execute(f"""
+            CREATE TABLE IF NOT EXISTS {TABLA_TRABAJOS} (
+                empresa     TEXT NOT NULL,
+                periodo     TEXT NOT NULL,
+                datos       JSONB NOT NULL,
+                n_invoices  INTEGER NOT NULL DEFAULT 0,
+                actualizado TIMESTAMPTZ NOT NULL DEFAULT now(),
+                PRIMARY KEY (empresa, periodo)
+            )""")
+    return True
+
+def limpiar_para_json(valor):
+    """Convierte NaN, tipos de numpy/pandas y fechas a valores que Postgres acepta en JSONB."""
+    if isinstance(valor, dict):
+        return {str(k): limpiar_para_json(v) for k, v in valor.items()}
+    if isinstance(valor, (list, tuple)):
+        return [limpiar_para_json(v) for v in valor]
+    if isinstance(valor, bool) or valor is None or isinstance(valor, str):
+        return valor
+    if hasattr(valor, "item"):  # numpy
+        valor = valor.item()
+    if isinstance(valor, float):
+        return None if valor != valor or valor in (float("inf"), float("-inf")) else valor
+    if isinstance(valor, int):
+        return valor
+    if hasattr(valor, "isoformat"):
+        return valor.isoformat()
+    return str(valor)
+
+def db_guardar(empresa: str, periodo: str, datos: dict, n_invoices: int):
+    from psycopg.types.json import Jsonb
+    with db_conectar() as con:
+        con.execute(f"""
+            INSERT INTO {TABLA_TRABAJOS} (empresa, periodo, datos, n_invoices, actualizado)
+            VALUES (%s, %s, %s, %s, now())
+            ON CONFLICT (empresa, periodo)
+            DO UPDATE SET datos = EXCLUDED.datos, n_invoices = EXCLUDED.n_invoices, actualizado = now()
+        """, (empresa, periodo, Jsonb(datos), n_invoices))
+
+@st.cache_data(ttl=60, show_spinner=False)
+def db_listar(url: str) -> list:
+    with db_conectar() as con:
+        filas_db = con.execute(
+            f"SELECT empresa, periodo, n_invoices, actualizado FROM {TABLA_TRABAJOS} ORDER BY actualizado DESC"
+        ).fetchall()
+    return [{"empresa": e, "periodo": p, "n_invoices": n, "actualizado": a} for e, p, n, a in filas_db]
+
+def db_abrir(empresa: str, periodo: str) -> dict | None:
+    with db_conectar() as con:
+        fila = con.execute(
+            f"SELECT datos FROM {TABLA_TRABAJOS} WHERE empresa = %s AND periodo = %s", (empresa, periodo)
+        ).fetchone()
+    return fila[0] if fila else None
+
+def db_eliminar(empresa: str, periodo: str):
+    with db_conectar() as con:
+        con.execute(f"DELETE FROM {TABLA_TRABAJOS} WHERE empresa = %s AND periodo = %s", (empresa, periodo))
+
+def huella(datos: dict) -> str:
+    return hashlib.md5(json.dumps(datos, sort_keys=True, default=str).encode()).hexdigest()
+
+def datos_de_empresa(empresa: str) -> dict:
+    filas_emp = [f for f in st.session_state.filas if f.get("empresa") == empresa]
+    return limpiar_para_json({
+        "version": 1,
+        "filas": filas_emp,
+        "tipo_cambio": {str(k): v for k, v in st.session_state.tipo_cambio.items()},
+    })
+
+def autoguardar() -> list:
+    """Guarda en Neon cada empresa de la sesión cuyos datos cambiaron. Devuelve mensajes de error."""
+    errores = []
+    if not DATABASE_URL or not st.session_state.filas:
+        return errores
+    periodo = st.session_state.mes_activo
+    guardados = st.session_state.setdefault("huellas_guardadas", {})
+    for emp in dict.fromkeys(f.get("empresa", "") for f in st.session_state.filas):
+        datos = datos_de_empresa(emp)
+        h = huella(datos)
+        if guardados.get(f"{emp}|{periodo}") == h:
+            continue
+        try:
+            db_guardar(emp, periodo, datos, len(datos["filas"]))
+            guardados[f"{emp}|{periodo}"] = h
+            st.session_state.ultimo_guardado = datetime.now(ZoneInfo("America/Lima")).strftime("%H:%M")
+            db_listar.clear()
+        except Exception as e:
+            errores.append(f"No se pudo guardar {emp}: {e}")
+    return errores
+
+def abrir_trabajo(empresa: str, periodo: str):
+    datos = db_abrir(empresa, periodo)
+    if not datos:
+        raise ValueError("No se encontró ese trabajo.")
+    filas_db = datos.get("filas", [])
+    st.session_state.filas = filas_db
+    st.session_state.tipo_cambio = {int(k): float(v) for k, v in (datos.get("tipo_cambio") or {}).items()}
+    st.session_state.empresa_activa = empresa
+    st.session_state.mes_activo = periodo
+    st.session_state.nps_cruzados = {
+        i: str(f.get("nac", "")).replace("16630-", "")
+        for i, f in enumerate(filas_db) if str(f.get("nac", "16630-")) not in ("16630-", "")
+    }
+    st.session_state.tc_archivo = None
+    st.session_state.tc_error = None
+    st.session_state.setdefault("huellas_guardadas", {})[f"{empresa}|{periodo}"] = huella(datos_de_empresa(empresa))
+
+DB_ACTIVA = False
+DB_ERROR = ""
+if DATABASE_URL:
+    try:
+        DB_ACTIVA = db_preparar(DATABASE_URL)
+    except Exception as e:
+        DB_ERROR = str(e)
 
 # ── Session state ─────────────────────────────────────────────────────────────
 if "tipo_cambio" not in st.session_state:
@@ -992,7 +1142,64 @@ with st.sidebar:
             st.session_state.tc_archivo = None
             st.session_state.tc_error = None
             st.rerun()
-    
+        if DB_ACTIVA:
+            st.caption("Limpiar todo solo vacía la pantalla: lo guardado en Neon se mantiene.")
+
+    estado_guardado = st.empty()
+
+    st.divider()
+    st.markdown("**💾 Trabajos guardados**")
+    if not DATABASE_URL:
+        st.caption("Para guardar trabajos y retomarlos después, agrega `DATABASE_URL` (Neon) en los Secrets de Streamlit.")
+    elif not DB_ACTIVA:
+        st.error(f"No se pudo conectar a Neon: {DB_ERROR[:200]}")
+    else:
+        try:
+            trabajos = db_listar(DATABASE_URL)
+        except Exception as e:
+            trabajos = []
+            st.error(f"No se pudo leer Neon: {str(e)[:200]}")
+        if not trabajos:
+            st.caption("Aún no hay trabajos guardados. Se guardan solos al procesar invoices.")
+        else:
+            tz_lima = ZoneInfo("America/Lima")
+            etiquetas = {
+                f"{t['empresa']} · {t['periodo']} · {t['n_invoices']} inv. · "
+                f"{t['actualizado'].astimezone(tz_lima).strftime('%d/%m %H:%M')}": t
+                for t in trabajos
+            }
+            elegido = st.selectbox("Trabajo", list(etiquetas.keys()), key="trabajo_elegido", label_visibility="collapsed")
+            t_sel = etiquetas[elegido]
+            col_a, col_b = st.columns(2)
+            with col_a:
+                if st.button("📂 Abrir", use_container_width=True, type="primary"):
+                    errores_previos = autoguardar()  # no perder lo que hay en pantalla
+                    if errores_previos:
+                        for e in errores_previos:
+                            st.error(e)
+                    else:
+                        try:
+                            abrir_trabajo(t_sel["empresa"], t_sel["periodo"])
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"No se pudo abrir: {e}")
+            with col_b:
+                confirmar = st.checkbox("Confirmar", key="confirmar_borrar", help="Marca para habilitar Eliminar")
+                if st.button("🗑️ Eliminar", use_container_width=True, disabled=not confirmar):
+                    try:
+                        db_eliminar(t_sel["empresa"], t_sel["periodo"])
+                        st.session_state.get("huellas_guardadas", {}).pop(f"{t_sel['empresa']}|{t_sel['periodo']}", None)
+                        db_listar.clear()
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"No se pudo eliminar: {e}")
+
+        if not st.session_state.filas:
+            pendiente = next((t for t in trabajos if t["empresa"] == st.session_state.empresa_activa
+                              and t["periodo"] == st.session_state.mes_activo), None)
+            if pendiente:
+                st.info(f"Ya hay un trabajo guardado de {pendiente['empresa']} · {pendiente['periodo']}. Ábrelo arriba para no empezar de cero.")
+
     st.divider()
     st.markdown("**Cómo usar:**")
     st.markdown("""
@@ -1624,3 +1831,12 @@ with tab6:
         )
 
         st.markdown('<div class="info-box">ℹ️ La pestaña <strong>RENTA_{mes}</strong> en el Excel exportado (Paso 5) contiene este mismo resumen.</div>', unsafe_allow_html=True)
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Guardado automático en Neon (al final, cuando ya se aplicaron los cambios)
+# ═══════════════════════════════════════════════════════════════════════════════
+if DB_ACTIVA:
+    for error_guardado in autoguardar():
+        estado_guardado.error(error_guardado)
+    if st.session_state.get("ultimo_guardado") and st.session_state.filas:
+        estado_guardado.caption(f"☁️ Guardado en Neon · {st.session_state.ultimo_guardado}")

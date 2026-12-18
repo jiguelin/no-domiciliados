@@ -55,3 +55,19 @@ Una vez desplegada, copia el link (ej: `https://tuapp.streamlit.app`) y compárt
 6. **Descargar Excel** final
 
 Para procesar otra empresa, cambia el nombre en el panel lateral y repite el proceso — los datos de ambas empresas se acumulan en el mismo Excel.
+
+## Guardar trabajos en Neon (opcional)
+
+Con una base de datos Neon, cada trabajo (empresa + periodo) se guarda solo: invoices, tipo de cambio y N° de orden.
+Puedes cerrar la app, procesar otra empresa y volver después con **💾 Trabajos guardados → Abrir** en la barra lateral.
+
+1. Crea un proyecto gratis en [neon.tech](https://neon.tech) (región sugerida: AWS São Paulo).
+2. Copia la *connection string* (botón **Connect**).
+3. En Streamlit Cloud → tu app → **Settings → Secrets**, agrega:
+
+```toml
+DATABASE_URL = "postgresql://usuario:clave@ep-xxxx.sa-east-1.aws.neon.tech/neondb?sslmode=require"
+APP_PASSWORD = "una-clave-para-el-equipo"   # recomendado: la app guarda datos de clientes
+```
+
+La tabla `trabajos_no_domiciliados` se crea sola la primera vez.
