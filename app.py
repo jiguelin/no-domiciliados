@@ -17,6 +17,8 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_CENTER, TA_RIGHT
 import os
 import zipfile
+import unicodedata
+from decimal import Decimal, ROUND_HALF_UP
 
 # ── Configuración de página ──────────────────────────────────────────────────
 st.set_page_config(
@@ -193,6 +195,17 @@ def expandir_archivos(archivos) -> tuple[list, list]:
             avisos.append(f"{nombre}: no es PDF ni ZIP, se ignoró.")
     return pdfs, avisos
 
+def redondear(valor) -> int:
+    """Redondeo comercial a entero (0.5 sube), como lo hace SUNAT. round() de Python redondea 150.5 a 150."""
+    try:
+        numero = float(valor)
+    except (TypeError, ValueError):
+        return 0
+    if numero != numero or numero in (float("inf"), float("-inf")):  # NaN o infinito
+        return 0
+    # str(round(x, 2)) evita arrastrar errores de coma flotante (149.465 -> "149.47" ya viene calculado)
+    return int(Decimal(str(round(numero, 2))).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
 def normalizar_comprobante(numero) -> str:
     """
     Deja el N° de comprobante con UNA sola serie, como exige el SIRE de SUNAT.
@@ -298,6 +311,7 @@ def extraer_invoice(pdf_bytes: bytes, tc_dict: dict, empresa: str) -> dict:
   "pais": "país del emisor en español",
   "domicilio": "dirección completa del emisor",
   "vat": "número VAT/RUC/Tax ID del emisor",
+  "ruc_cliente": "RUC peruano de 11 dígitos del cliente que recibe la factura, o vacío si no aparece",
   "invoice": "número de factura exacto",
   "monto_original": número_decimal_del_monto_tal_como_aparece_en_la_factura,
   "moneda_original": "USD o PEN"
@@ -351,6 +365,7 @@ IMPORTANTE:
             "domicilio": data.get("domicilio", ""),
             "vat": data.get("vat", ""),
             "invoice": normalizar_comprobante(data.get("invoice", "")),
+            "ruc_cliente": re.sub(r"\D", "", str(data.get("ruc_cliente") or ""))[:11],
             "nac": "16630-",
             "usd": usd,
             "tc": tc,
@@ -431,7 +446,7 @@ def extraer_detalle_declaraciones(file_bytes: bytes, filename: str) -> list:
                     continue
                 try:
                     importe_raw = row[col_importe] if col_importe is not None else None
-                    importe = int(round(float(importe_raw)))
+                    importe = redondear(float(importe_raw))
                 except (TypeError, ValueError):
                     continue
                 if importe <= 0:
@@ -482,7 +497,7 @@ Responde SOLO con JSON válido sin markdown, en este formato exacto:
     try:
         data = parse_json_ia(resp.content[0].text)
         for d in data:
-            d["importe"] = int(round(float(d["importe"])))
+            d["importe"] = redondear(float(d["importe"]))
         return data
     except Exception:
         return []
@@ -516,7 +531,7 @@ El importe siempre es numero entero en soles."""
     try:
         data = parse_json_ia(resp.content[0].text)
         for d in data:
-            d["importe"] = int(round(float(d["importe"])))
+            d["importe"] = redondear(float(d["importe"]))
         return data
     except Exception:
         return []
@@ -577,17 +592,83 @@ def cruzar_pagos_con_invoices(pagos: list, filas: list) -> dict:
     filas_pendientes = list(range(len(filas)))
 
     for pago in pagos:
-        monto_pago = int(round(pago["importe"]))
+        monto_pago = redondear(pago["importe"])
 
         for idx in filas_pendientes:
             fila = filas[idx]
-            igv_fila = int(round(fila["igv_soles"]))
+            igv_fila = redondear(fila["igv_soles"])
             if igv_fila == monto_pago:
                 resultado[idx] = pago["n_orden"]
                 filas_pendientes.remove(idx)
                 break
 
     return resultado
+
+# ── Archivo de importación SUNAT (Comprobantes Servicios No Domiciliados) ───
+MESES_ES = {"ENERO": 1, "FEBRERO": 2, "MARZO": 3, "ABRIL": 4, "MAYO": 5, "JUNIO": 6, "JULIO": 7,
+            "AGOSTO": 8, "SETIEMBRE": 9, "SEPTIEMBRE": 9, "OCTUBRE": 10, "NOVIEMBRE": 11, "DICIEMBRE": 12}
+
+def periodo_sugerido(mes_texto: str, filas: list) -> str:
+    """Deduce el periodo aaaamm a partir del mes de la barra lateral (11_2026, NOVIEMBRE_2026...) o de las fechas."""
+    t = str(mes_texto or "").upper()
+    anio = re.search(r"(20\d{2})", t)
+    if anio:
+        resto = t.replace(anio.group(1), " ")
+        mes_num = re.search(r"\b(0?[1-9]|1[0-2])\b", re.sub(r"[_\-/]", " ", resto))
+        mes = int(mes_num.group(1)) if mes_num else next((v for k, v in MESES_ES.items() if k in resto), None)
+        if mes:
+            return f"{anio.group(1)}{mes:02d}"
+    fechas = [str(f.get("fecha", ""))[:7] for f in filas if re.match(r"\d{4}-\d{2}", str(f.get("fecha", "")))]
+    if fechas:
+        frecuente = max(set(fechas), key=fechas.count)
+        return frecuente.replace("-", "")
+    return ""
+
+def limpiar_campo_sunat(texto: str) -> str:
+    """Solo letras y números, sin tildes ni signos (SUNAT rechaza caracteres especiales: error P109)."""
+    t = unicodedata.normalize("NFKD", str(texto or "")).encode("ascii", "ignore").decode()
+    return re.sub(r"[^A-Za-z0-9]", "", t).upper()
+
+def separar_serie_numero(invoice: str) -> tuple[str, str]:
+    """702-106823354 -> ("702", "106823354"). Sin serie -> ("NNNN", número), como indica SUNAT."""
+    partes = [p for p in normalizar_comprobante(invoice).split("-") if p]
+    if len(partes) >= 2:
+        return limpiar_campo_sunat(partes[0]), limpiar_campo_sunat("".join(partes[1:]))
+    return "NNNN", limpiar_campo_sunat(partes[0] if partes else "")
+
+def preparar_importacion_sunat(filas: list, periodo: str) -> tuple[list, list]:
+    """Devuelve (registros para el archivo, avisos). IGV redondeado a entero."""
+    registros, avisos, vistos = [], [], set()
+    for f in filas:
+        serie, numero = separar_serie_numero(f.get("invoice", ""))
+        igv = redondear(f.get("igv_soles", 0))
+        etiqueta = f"{f.get('proveedor', '')} · {f.get('invoice', '') or 'sin número'}"
+        if not numero or set(numero) == {"0"}:
+            avisos.append(f"{etiqueta}: no tiene número de comprobante, no se incluyó.")
+            continue
+        if igv <= 0:
+            avisos.append(f"{etiqueta}: el IGV redondeado es 0, no se incluyó.")
+            continue
+        if len(serie) > 10 or len(numero) > 15:
+            avisos.append(f"{etiqueta}: la serie ({serie}) supera 10 caracteres o el número ({numero}) supera 15. SUNAT lo rechazará; corrígelo en la tabla.")
+            continue
+        if (serie, numero) in vistos:
+            avisos.append(f"{etiqueta}: está repetido, se incluyó una sola vez.")
+            continue
+        vistos.add((serie, numero))
+        registros.append({"periodo": periodo, "serie": serie, "numero": numero, "igv": igv,
+                          "proveedor": f.get("proveedor", ""), "fecha": f.get("fecha", "")})
+    return registros, avisos
+
+def generar_zip_sunat(ruc: str, periodo: str, correlativo: int, registros: list) -> tuple[str, bytes, str]:
+    """Arma RUC_ND_aaaamm_NN.txt (campos separados por |) dentro de un ZIP con el mismo nombre."""
+    base = f"{ruc}_ND_{periodo}_{correlativo:02d}"
+    lineas = [f"{r['periodo']}|{r['serie']}|{r['numero']}|{r['igv']}.00|" for r in registros]
+    contenido = "\r\n".join(lineas) + "\r\n"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{base}.txt", contenido.encode("ascii"))
+    return f"{base}.zip", buffer.getvalue(), contenido
 
 # ── Generación de Excel ───────────────────────────────────────────────────────
 def generar_excel(filas: list, mes: str) -> bytes:
@@ -733,7 +814,7 @@ def filas_nps_pendientes(filas: list) -> list:
     """Filtra los invoices con IGV > S/1 (los que requieren generar NPS individual)."""
     pendientes = []
     for f in filas:
-        igv_redondeado = int(round(f["igv_soles"]))
+        igv_redondeado = redondear(f["igv_soles"])
         if igv_redondeado > 1:
             pendientes.append({**f, "igv_redondeado": igv_redondeado})
     return pendientes
@@ -918,7 +999,7 @@ with st.sidebar:
 1. Configura empresa y mes
 2. Sube el PDF de tipo de cambio SUNAT
 3. Sube los PDFs de invoices (o un ZIP con todos)
-4. Revisa y edita la tabla
+4. Revisa y edita la tabla, y descarga el ZIP para "Importar" en SUNAT
 5. Sube el reporte "Detalle de Declaraciones y Pagos" de SUNAT para llenar N° orden
 6. Descarga el Excel
     """)
@@ -1202,6 +1283,73 @@ with tab3:
 
         st.divider()
 
+        # ── Archivo para importar en SUNAT ───────────────────────────────────
+        st.markdown('<div class="step-card"><h3>📤 Archivo para "Importar" en SUNAT</h3>Genera el ZIP para cargar todos los invoices de una vez en SUNAT → Comprobantes Servicios No Domiciliados → botón <b>Importar</b>. El IGV va redondeado a soles enteros.</div>', unsafe_allow_html=True)
+
+        empresas_en_vista = list(dict.fromkeys(f["empresa"] for f in filas_mostrar))
+        if len(empresas_en_vista) > 1:
+            st.markdown('<div class="info-box">ℹ️ Hay varias empresas cargadas. Elige una en "Filtrar por empresa" (arriba de la tabla): SUNAT pide un archivo por RUC.</div>', unsafe_allow_html=True)
+        elif empresas_en_vista:
+            emp_sunat = empresas_en_vista[0]
+            rucs_guardados = st.session_state.setdefault("rucs_empresa", {})
+            ruc_detectado = next((f.get("ruc_cliente") for f in filas_mostrar if len(str(f.get("ruc_cliente", ""))) == 11), "")
+
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                ruc_sunat = st.text_input(
+                    f"RUC de {emp_sunat}", value=rucs_guardados.get(emp_sunat, ruc_detectado),
+                    max_chars=11, key=f"ruc_sunat_{emp_sunat}",
+                    help="Se lee de las facturas cuando aparece. Va en el nombre del archivo."
+                ).strip()
+                rucs_guardados[emp_sunat] = ruc_sunat
+            with c2:
+                periodo_sunat = st.text_input(
+                    "Periodo (aaaamm)", value=periodo_sugerido(st.session_state.mes_activo, filas_mostrar),
+                    max_chars=6, key="periodo_sunat",
+                    help="Debe ser el mismo periodo que eliges en la pantalla de SUNAT (ej. 11/2026 → 202611)."
+                ).strip()
+            with c3:
+                correlativo_sunat = st.number_input(
+                    "N° de envío", min_value=1, max_value=99, value=1, step=1, key="correlativo_sunat",
+                    help="01 para el primer archivo del periodo. Si vuelves a importar en el mismo periodo, usa 02, 03..."
+                )
+
+            errores_sunat = []
+            if not re.fullmatch(r"\d{11}", ruc_sunat):
+                errores_sunat.append("El RUC debe tener 11 dígitos.")
+            if not re.fullmatch(r"20\d{2}(0[1-9]|1[0-2])", periodo_sunat):
+                errores_sunat.append("El periodo debe tener el formato aaaamm, por ejemplo 202611.")
+
+            if errores_sunat:
+                for e in errores_sunat:
+                    st.warning(e)
+            else:
+                registros_sunat, avisos_sunat = preparar_importacion_sunat(filas_mostrar, periodo_sunat)
+                for aviso in avisos_sunat:
+                    st.warning(aviso)
+                otros_meses = [r for r in registros_sunat if r["fecha"] and str(r["fecha"])[:7].replace("-", "") != periodo_sunat]
+                if otros_meses:
+                    st.info(f"ℹ️ {len(otros_meses)} invoice(s) tienen fecha de otro mes y se registrarán en el periodo {periodo_sunat}. Revisa que sea correcto.")
+
+                if registros_sunat:
+                    st.dataframe(
+                        pd.DataFrame([{"Periodo": r["periodo"], "Serie": r["serie"], "Número": r["numero"],
+                                       "IGV por pagar": r["igv"], "Proveedor": r["proveedor"]} for r in registros_sunat]),
+                        use_container_width=True, hide_index=True,
+                        column_config={"IGV por pagar": st.column_config.NumberColumn(format="S/ %d")},
+                    )
+                    nombre_zip, zip_bytes, contenido_txt = generar_zip_sunat(ruc_sunat, periodo_sunat, int(correlativo_sunat), registros_sunat)
+                    st.metric("Total IGV en el archivo", f"S/ {sum(r['igv'] for r in registros_sunat):,}")
+                    st.download_button(
+                        f"📤 Descargar {nombre_zip}", data=zip_bytes, file_name=nombre_zip,
+                        mime="application/zip", type="primary", use_container_width=True,
+                    )
+                    with st.expander("Ver contenido del archivo"):
+                        st.code(contenido_txt, language="text")
+                    st.caption("En SUNAT: elige el mismo periodo → Importar → selecciona este ZIP. Descarga y guarda la constancia y el archivo de errores que muestra SUNAT, porque solo se pueden bajar una vez.")
+
+        st.divider()
+
         # Agregar fila manual
         with st.expander("➕ Agregar invoice manualmente"):
             c1, c2, c3 = st.columns(3)
@@ -1335,7 +1483,7 @@ with tab4:
                                 resumen.append({
                                     "Proveedor": fila["proveedor"],
                                     "Invoice": fila["invoice"],
-                                    "IGV S/. (redondeado)": int(round(fila["igv_soles"])),
+                                    "IGV S/. (redondeado)": redondear(fila["igv_soles"]),
                                     "N° Orden asignado": f"16630-{n_orden}"
                                 })
                             st.dataframe(pd.DataFrame(resumen), use_container_width=True, hide_index=True)
@@ -1345,7 +1493,7 @@ with tab4:
             st.markdown("**⚠️ Invoices sin N° de orden:**")
             for idx in sin_cruzar:
                 f = st.session_state.filas[idx]
-                st.markdown(f"- {f['proveedor']} · {f['invoice']} · IGV S/. {int(round(f['igv_soles']))}")
+                st.markdown(f"- {f['proveedor']} · {f['invoice']} · IGV S/. {redondear(f['igv_soles'])}")
 
     st.divider()
 
@@ -1361,7 +1509,7 @@ with tab4:
                 "Empresa": f["empresa"],
                 "Proveedor": f["proveedor"],
                 "N° Invoice": f["invoice"],
-                "IGV S/.": int(round(f["igv_soles"])),
+                "IGV S/.": redondear(f["igv_soles"]),
                 "N° de orden (sin 16630-)": f.get("nac", "16630-").replace("16630-", ""),
             }
             for f in st.session_state.filas
